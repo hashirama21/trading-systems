@@ -1,0 +1,8 @@
+cmake-build-debug/
+cmake-build-release/
+build/
+.idea/
+*.log
+*.o
+*.a
+perf_analysis.html
