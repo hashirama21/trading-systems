@@ -8,87 +8,47 @@ The project simulates a full trading ecosystem — exchange side (matching engin
 
 ## Architecture
 
-```
-┌─────────────────────────────────────────────────┐   ┌─────────────────────────────────────────────────┐
-│                  EXCHANGE                        │   │               TRADING CLIENT                     │
-│                                                  │   │                                                  │
-│  ┌──────────────┐   LFQueue   ┌───────────────┐  │   │  ┌──────────────┐   LFQueue   ┌───────────────┐ │
-│  │  OrderServer │ ──────────▶ │MatchingEngine │  │   │  │ OrderGateway │ ──────────▶ │  TradeEngine  │ │
-│  │  (TCP:12345) │ ◀────────── │  (per-ticker  │  │   │  │  (TCP client)│ ◀────────── │               │ │
-│  └──────────────┘             │  order books) │  │   │  └──────────────┘             │  FeatureEngine│ │
-│                               └───────┬───────┘  │   │                               │  PositionKpr  │ │
-│                                       │ LFQueue   │   │  ┌──────────────┐             │  RiskManager  │ │
-│                               ┌───────▼───────┐  │   │  │   MktData    │   LFQueue   │  OrderManager │ │
-│                               │  MarketData   │  │   │  │  Consumer    │ ──────────▶ │               │ │
-│                               │  Publisher    │  │   │  │  (UDP mcast) │             │  MarketMaker  │ │
-│                               │               │  │   │  └──────────────┘             │    or         │ │
-│                               │  Incremental  │─UDP──▶                               │  LiquidityTkr │ │
-│                               │  Snapshot     │─UDP──▶                               └───────────────┘ │
-│                               └───────────────┘  │   │                                                  │
-└──────────────────────────────────────────────────┘   └──────────────────────────────────────────────────┘
-```
+```mermaid
+graph TD
+    subgraph EXCHANGE
+        OS[OrderServer<br/>TCP :12345]
+        ME[MatchingEngine<br/>per-ticker order books]
+        MDP[MarketDataPublisher]
+        SS[SnapshotSynthesizer]
+    end
 
----
+    subgraph TRADING_CLIENT
+        OG[OrderGateway<br/>TCP client]
+        TE[TradeEngine]
+        FE[FeatureEngine]
+        PK[PositionKeeper]
+        RM[RiskManager]
+        OM[OrderManager]
+        MDC[MarketDataConsumer<br/>UDP multicast]
+        ALGO[MarketMaker<br/>or LiquidityTaker]
+    end
 
-## Project Structure
+    OS -->|LFQueue MEClientRequest| ME
+    ME -->|LFQueue MEClientResponse| OS
+    ME -->|LFQueue MEMarketUpdate| MDP
+    MDP -->|LFQueue MDPMarketUpdate| SS
 
-```
-trading-systems/
-├── common/                       # Shared infrastructure
-│   ├── types.h                   # Domain types: OrderId, TickerId, Price, Qty, Side, AlgoType, RiskCfg
-│   ├── lf_queue.h                # SPSC lock-free ring buffer
-│   ├── mem_pool.h                # Fixed-size memory pool (placement new, zero malloc on hot path)
-│   ├── logger.h                  # Quill logger helpers (createLogger, startLoggingBackend)
-│   ├── perf_utils.h              # rdtsc() + START_MEASURE/END_MEASURE/TTT_MEASURE macros
-│   ├── time_utils.h              # Nanosecond timestamps via std::chrono
-│   ├── thread_utils.h            # createAndStartThread with CPU affinity, semaphore-based ready signal
-│   ├── socket_utils.h            # TCP/UDP socket creation, non-blocking, Nagle disable, SO_TIMESTAMP
-│   ├── tcp_socket.h/cpp          # Non-blocking TCP socket with epoll
-│   ├── tcp_server.h/cpp          # TCP server accepting multiple client connections
-│   ├── mcast_socket.h/cpp        # UDP multicast send/receive
-│   └── macros.h                  # LIKELY/UNLIKELY, ASSERT, FATAL
-│
-├── exchange/                     # Exchange simulation
-│   ├── exchange_main.cpp         # Entry point: wires all components, starts threads
-│   ├── matcher/
-│   │   ├── me_order.h            # MEOrder, MEOrdersAtPrice node types + hash map typedefs
-│   │   ├── me_order_book.h/cpp   # Per-ticker limit order book (price-time priority matching)
-│   │   └── matching_engine.h/cpp # Dispatches client requests to order books, publishes responses
-│   ├── order_server/
-│   │   ├── client_request.h      # MEClientRequest, OMClientRequest wire format
-│   │   ├── client_response.h     # MEClientResponse, OMClientResponse wire format
-│   │   ├── fifo_sequencer.h      # Sorts multi-client requests by receive timestamp before forwarding
-│   │   └── order_server.h/cpp    # TCP server: receives orders, sends responses
-│   └── market_data/
-│       ├── market_update.h       # MEMarketUpdate, MDPMarketUpdate wire format
-│       ├── market_data_publisher.h/cpp  # Publishes incremental updates via UDP multicast
-│       └── snapshot_synthesizer.h/cpp   # Reconstructs full book snapshot, publishes periodically
-│
-├── trading/                      # Trading client
-│   ├── trading_main.cpp          # Entry point: parses args, wires components, runs algo
-│   ├── strategy/
-│   │   ├── market_order.h        # MarketOrder, MarketOrdersAtPrice, BBO types
-│   │   ├── market_order_book.h/cpp  # Client-side limit order book (mirrors exchange state)
-│   │   ├── feature_engine.h      # Computes fair price and aggressive trade qty ratio
-│   │   ├── market_maker.h/cpp    # Passive market-making algorithm
-│   │   ├── liquidity_taker.h/cpp # Aggressive momentum algorithm
-│   │   ├── om_order.h            # OMOrder state machine (PENDING_NEW → LIVE → DEAD)
-│   │   ├── order_manager.h/cpp   # Manages order lifecycle, routes requests through risk
-│   │   ├── position_keeper.h     # Tracks position, realized/unrealized PnL, VWAP per ticker
-│   │   ├── risk_manager.h/cpp    # Pre-trade checks: order size, position, loss limits
-│   │   └── trade_engine.h/cpp    # Main loop: dispatches market data and responses to strategies
-│   ├── market_data/
-│   │   └── market_data_consumer.h/cpp  # Subscribes to multicast, handles snapshot recovery
-│   └── order_gw/
-│       └── order_gateway.h/cpp   # TCP client to exchange order server, sequence tracking
-│
-├── benchmarks/
-│   └── CMakeLists.txt
-├── scripts/
-│   ├── build.sh
-│   ├── run_exchange_and_clients.sh
-│   └── run_benchmarks.sh
-└── CMakeLists.txt
+    MDP -->|UDP multicast incremental| MDC
+    SS  -->|UDP multicast snapshot| MDC
+
+    OG -->|LFQueue MEClientRequest| TE
+    TE -->|LFQueue MEClientRequest| OG
+
+    MDC -->|LFQueue MEMarketUpdate| TE
+
+    TE --> FE
+    TE --> PK
+    TE --> RM
+    TE --> OM
+    OM --> ALGO
+    FE --> ALGO
+
+    OG <-->|TCP| OS
 ```
 
 ---
